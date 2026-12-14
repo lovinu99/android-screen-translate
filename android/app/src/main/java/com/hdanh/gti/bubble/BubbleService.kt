@@ -8,17 +8,21 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -67,6 +71,9 @@ class BubbleService : Service() {
         private const val NOTIFICATION_ID = 42
         private const val CHANNEL_ID = "gti-quick"
 
+        @Volatile
+        private var runningInstance: BubbleService? = null
+
         fun start(context: Context) {
             val mode = AppSettings.mode(context)
             if (mode == AppSettings.MODE_NOTIFICATION) {
@@ -79,6 +86,19 @@ class BubbleService : Service() {
         fun stop(context: Context) {
             context.stopService(Intent(context, BubbleService::class.java))
         }
+
+        /**
+         * Reconciles UI active state with the actual service and overlay window when returning
+         * to the app. Prevents the toggle from staying green when the bubble is missing.
+         */
+        fun reconcile(context: Context) {
+            val instance = runningInstance
+            if (instance == null) {
+                BubbleState.setActive(false)
+                return
+            }
+            instance.reconcileNow()
+        }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -87,6 +107,12 @@ class BubbleService : Service() {
     private var bubbleIcon: ImageView? = null
     private var bubbleProgress: android.widget.ProgressBar? = null
     private var params: WindowManager.LayoutParams? = null
+
+    /** Bottom drag-to-close "×" overlay shown only while the bubble is being dragged. */
+    private var dismissTarget: View? = null
+    private var dismissCircle: View? = null
+    private var dismissCircleBg: GradientDrawable? = null
+    private var dismissArmed = false
 
     /** Last bubble position, kept across hide/show so the bubble does not jump after a tap. */
     private var lastX: Int? = null
@@ -115,13 +141,19 @@ class BubbleService : Service() {
     private var engineSource = AppSettings.DEFAULT_SOURCE_LANG
     private var engineTarget = AppSettings.DEFAULT_TARGET_LANG
 
-    private val restoreRunnable = Runnable { show() }
+    private val restoreRunnable = Runnable {
+        if (!show()) {
+            stopSelf()
+        }
+    }
 
     /** Safety net: if no capture ever reports back, the bubble must not stay busy forever. */
     private val timeoutRunnable = Runnable {
         pendingRegion = null
         setBusy(false)
-        show()
+        if (!show()) {
+            stopSelf()
+        }
     }
 
     private val restoreHook: (Boolean) -> Unit = { keepBusy ->
@@ -140,6 +172,9 @@ class BubbleService : Service() {
         main.post {
             pendingRegion = null
             setBusy(false)
+            if (!show()) {
+                stopSelf()
+            }
             overlay?.showMessage("Capture failed: $message")
         }
     }
@@ -151,10 +186,10 @@ class BubbleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        runningInstance = this
         mode = AppSettings.mode(this)
         windowManager = getSystemService(WindowManager::class.java)
         BubbleBus.restore = restoreHook
-        BubbleState.setActive(true)
 
         regionSelector = RegionSelectorOverlay(this)
         overlay = ResultOverlay(this)
@@ -166,8 +201,16 @@ class BubbleService : Service() {
         if (mode == AppSettings.MODE_NOTIFICATION) {
             createNotificationChannel()
             startForegroundWithNotification()
+            BubbleState.setActive(true)
         } else {
-            show()
+            if (show()) {
+                BubbleState.setActive(true)
+            } else {
+                Log.i(TAG, "bubble: initial show failed, stopping service")
+                BubbleState.setActive(false)
+                stopSelf()
+                return
+            }
         }
 
         // Live update for bubble size, alpha, and engine languages
@@ -197,6 +240,9 @@ class BubbleService : Service() {
                     applyMode(desiredMode)
                 } else if (mode == AppSettings.MODE_NOTIFICATION) {
                     startForegroundWithNotification()
+                    BubbleState.setActive(true)
+                } else {
+                    reconcileNow()
                 }
             }
         }
@@ -216,13 +262,57 @@ class BubbleService : Service() {
         if (mode == AppSettings.MODE_NOTIFICATION) {
             createNotificationChannel()
             startForegroundWithNotification()
+            BubbleState.setActive(true)
         } else {
-            show()
+            if (show()) {
+                BubbleState.setActive(true)
+            } else {
+                Log.i(TAG, "bubble: switch to bubble mode failed, stopping service")
+                BubbleState.setActive(false)
+                stopSelf()
+                return
+            }
         }
         Log.i(TAG, "bubble: switched mode to $mode")
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        clampCurrentBubble()
+    }
+
+    private fun reconcileNow() {
+        main.post {
+            if (runningInstance !== this) return@post
+            if (!Settings.canDrawOverlays(this)) {
+                Log.i(TAG, "bubble: overlay permission missing, stopping service")
+                stopSelf()
+                return@post
+            }
+            if (mode == AppSettings.MODE_BUBBLE && !busy && regionSelector?.isShowing != true) {
+                val current = bubble
+                if (current == null || !current.isAttachedToWindow) {
+                    if (current != null) {
+                        bubble = null
+                        bubbleIcon = null
+                        bubbleProgress = null
+                        params = null
+                    }
+                    if (!show()) {
+                        Log.i(TAG, "bubble: reconcile could not restore bubble, stopping service")
+                        stopSelf()
+                        return@post
+                    }
+                } else {
+                    clampCurrentBubble()
+                }
+            }
+            BubbleState.setActive(true)
+        }
+    }
+
     override fun onDestroy() {
+        if (runningInstance === this) runningInstance = null
         BubbleState.setActive(false)
         BubbleBus.restore = null
         main.removeCallbacks(restoreRunnable)
@@ -231,6 +321,7 @@ class BubbleService : Service() {
         if (CaptureBus.onError === errorHandler) CaptureBus.onError = null
         overlay?.dismiss()
         releaseEngine()
+        hideDismissTarget()
         hide()
 
         regionSelector?.dismiss()
@@ -449,7 +540,7 @@ class BubbleService : Service() {
         return metrics.widthPixels to metrics.heightPixels
     }
 
-    private fun show() {
+    private fun show(): Boolean {
         main.removeCallbacks(restoreRunnable)
         main.removeCallbacks(timeoutRunnable)
 
@@ -457,12 +548,25 @@ class BubbleService : Service() {
         // (restoreHook(true) arrives while the translation is still running), so only refresh.
         if (mode == AppSettings.MODE_NOTIFICATION) {
             refreshNotificationIfNeeded()
-            return
+            return true
         }
 
-        if (bubble != null) {
-            applyBusy()
-            return
+        if (!Settings.canDrawOverlays(this)) {
+            Log.i(TAG, "bubble: cannot show without overlay permission")
+            return false
+        }
+
+        val existing = bubble
+        if (existing != null) {
+            if (existing.isAttachedToWindow) {
+                applyBusy()
+                clampCurrentBubble()
+                return true
+            }
+            bubble = null
+            bubbleIcon = null
+            bubbleProgress = null
+            params = null
         }
 
         val density = resources.displayMetrics.density
@@ -522,7 +626,25 @@ class BubbleService : Service() {
         }
 
         container.setOnTouchListener(DragOrTap(container))
-        try {
+        container.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) {
+                if (bubble === v) {
+                    // Detached externally rather than via hide(). Clear stale refs so we never
+                    // leave the toggle green with no visible bubble.
+                    Log.i(TAG, "bubble: view detached unexpectedly")
+                    bubble = null
+                    bubbleIcon = null
+                    bubbleProgress = null
+                    params = null
+                    hideDismissTarget()
+                    if (!Settings.canDrawOverlays(this@BubbleService)) {
+                        stopSelf()
+                    }
+                }
+            }
+        })
+        return try {
             windowManager.addView(container, layout)
             bubble = container
             bubbleIcon = icon
@@ -530,12 +652,15 @@ class BubbleService : Service() {
             params = layout
             applyBusy()
             Log.i(TAG, "bubble: shown at ${layout.x},${layout.y} size=$size alpha=$alpha busy=$busy")
+            true
         } catch (t: Throwable) {
             Log.i(TAG, "bubble: cannot add view: $t")
+            false
         }
     }
 
     private fun hide() {
+        hideDismissTarget()
         val view = bubble ?: return
         params?.let {
             lastX = it.x
@@ -549,6 +674,19 @@ class BubbleService : Service() {
         main.removeCallbacks(timeoutRunnable)
         try {
             windowManager.removeViewImmediate(view)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun clampCurrentBubble() {
+        val view = bubble ?: return
+        val layout = params ?: return
+        if (!view.isAttachedToWindow) return
+        clamp(layout, layout.width)
+        lastX = layout.x
+        lastY = layout.y
+        try {
+            windowManager.updateViewLayout(view, layout)
         } catch (_: Throwable) {
         }
     }
@@ -881,6 +1019,131 @@ class BubbleService : Service() {
         }
     }
 
+    // --------------------------------------------------------- drag-to-close target
+
+    private fun showDismissTarget() {
+        if (dismissTarget != null) return
+        if (!Settings.canDrawOverlays(this)) return
+
+        val density = resources.displayMetrics.density
+        val wrapperSize = (88 * density).toInt()
+        val circleSize = (56 * density).toInt()
+        val iconPadding = (14 * density).toInt()
+
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(0xCC1F2937.toInt())
+            setStroke((1.5f * density).toInt().coerceAtLeast(1), 0x80FFFFFF.toInt())
+        }
+
+        val circle = android.widget.FrameLayout(this).apply {
+            background = bg
+            elevation = 6f * density
+        }
+        val closeIcon = ImageView(this).apply {
+            setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+            setColorFilter(Color.WHITE)
+            setPadding(iconPadding, iconPadding, iconPadding, iconPadding)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        circle.addView(
+            closeIcon,
+            android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val wrapper = android.widget.FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+        wrapper.addView(
+            circle,
+            android.widget.FrameLayout.LayoutParams(circleSize, circleSize, Gravity.CENTER)
+        )
+
+        val layout = WindowManager.LayoutParams(
+            wrapperSize,
+            wrapperSize,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = (48 * density).toInt()
+        }
+
+        try {
+            windowManager.addView(wrapper, layout)
+            dismissTarget = wrapper
+            dismissCircle = circle
+            dismissCircleBg = bg
+            dismissArmed = false
+            circle.alpha = 0f
+            circle.scaleX = 0.7f
+            circle.scaleY = 0.7f
+            circle.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(140)
+                .start()
+        } catch (t: Throwable) {
+            Log.i(TAG, "bubble: cannot show dismiss target: $t")
+        }
+    }
+
+    private fun hideDismissTarget() {
+        val target = dismissTarget ?: return
+        dismissTarget = null
+        dismissCircle = null
+        dismissCircleBg = null
+        dismissArmed = false
+        try {
+            windowManager.removeViewImmediate(target)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun isOverDismissTarget(rawX: Float, rawY: Float): Boolean {
+        val circle = dismissCircle ?: return false
+        val density = resources.displayMetrics.density
+        val cx: Float
+        val cy: Float
+        if (circle.width > 0 && circle.height > 0) {
+            val loc = IntArray(2)
+            circle.getLocationOnScreen(loc)
+            cx = loc[0] + circle.width / 2f
+            cy = loc[1] + circle.height / 2f
+        } else {
+            val (screenW, screenH) = screenSize()
+            cx = screenW / 2f
+            cy = screenH - 92f * density
+        }
+        val hitRadius = 76f * density
+        val dx = rawX - cx
+        val dy = rawY - cy
+        return (dx * dx + dy * dy) <= hitRadius * hitRadius
+    }
+
+    private fun updateDismissTargetState(armed: Boolean, feedbackView: View) {
+        if (dismissArmed == armed) return
+        dismissArmed = armed
+        dismissCircleBg?.setColor(if (armed) 0xE6DC2626.toInt() else 0xCC1F2937.toInt())
+        val scale = if (armed) 1.22f else 1f
+        dismissCircle?.animate()
+            ?.scaleX(scale)
+            ?.scaleY(scale)
+            ?.setDuration(120)
+            ?.start()
+        if (armed) {
+            feedbackView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        }
+    }
+
     // ------------------------------------------------------------- drag / tap
 
     private inner class DragOrTap(
@@ -911,7 +1174,10 @@ class BubbleService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchX).toInt()
                     val dy = (event.rawY - touchY).toInt()
-                    if (abs(dx) > 12 || abs(dy) > 12) moved = true
+                    if (!moved && (abs(dx) > 12 || abs(dy) > 12)) {
+                        moved = true
+                        showDismissTarget()
+                    }
                     if (moved) {
                         layout.x = startX + dx
                         layout.y = startY + dy
@@ -921,15 +1187,27 @@ class BubbleService : Service() {
                             windowManager.updateViewLayout(view, layout)
                         } catch (_: Throwable) {
                         }
+                        updateDismissTargetState(
+                            isOverDismissTarget(event.rawX, event.rawY),
+                            v
+                        )
                     }
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) {
+                    val shouldClose = moved && isOverDismissTarget(event.rawX, event.rawY)
+                    hideDismissTarget()
+                    if (shouldClose) {
+                        Log.i(TAG, "bubble: dismissed via drag to close")
+                        stopSelf()
+                    } else if (!moved) {
                         onTapped()
                     }
                     return true
                 }
-                MotionEvent.ACTION_CANCEL -> return true
+                MotionEvent.ACTION_CANCEL -> {
+                    hideDismissTarget()
+                    return true
+                }
             }
             return true
         }

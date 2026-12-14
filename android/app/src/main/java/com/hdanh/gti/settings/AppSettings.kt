@@ -39,7 +39,7 @@ object AppSettings {
     const val DEFAULT_TARGET_LANG = "vi"
 
     const val KEY_MAX_IMAGE_DIM = "max_image_dim"
-    const val MAX_IMAGE_DIM_DEFAULT = 1440
+    const val MAX_IMAGE_DIM_DEFAULT = 1080
     const val JPEG_QUALITY = 85
 
     /** Longest-edge downscale cap in pixels; 0 means original resolution. */
