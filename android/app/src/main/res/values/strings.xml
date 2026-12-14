@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Dịch Nhanh</string>
+    <string name="a11y_label">Dịch Nhanh screenshot</string>
+    <string name="a11y_description">Takes a screenshot only when you tap the translate bubble or notification. It does not read screen content, text, or the UI hierarchy.</string>
+</resources>

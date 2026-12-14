@@ -1,0 +1,23 @@
+/target
+/output*
+/samples/output
+/.session
+/.env
+*.log
+/gti-chrome-profile
+
+# Android / Gradle
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties
+.idea/
+*.iml
+
+# Signing keys & packaged binaries (distributed via GitHub Releases)
+*.jks
+*.keystore
+*.apk
+*.aab
+

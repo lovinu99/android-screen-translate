@@ -1,0 +1,26 @@
+[package]
+name = "gti-translate"
+version = "0.1.0"
+edition = "2021"
+description = "Prototype CLI for Google Translate's internal image translation RPC (WqWDPb)"
+license = "MIT"
+
+[workspace]
+members = ["gti-core"]
+resolver = "2"
+
+[dependencies]
+gti-core = { path = "gti-core" }
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", features = ["sink"] }
+reqwest = { version = "0.13", features = ["json", "cookies", "form"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
+
+[profile.release]
+strip = true
+lto = "thin"

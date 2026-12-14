@@ -1,0 +1,27 @@
+[package]
+name = "gti-core"
+version = "0.1.0"
+edition = "2021"
+description = "Platform-independent core for Google Translate's image translation RPC (WqWDPb)"
+license = "MIT"
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[features]
+# UniFFI is only needed by the Android (or other non-Rust) build. Leaving it off keeps
+# the Windows CLI free of the bindgen dependency tree.
+default = []
+ffi = ["dep:uniffi"]
+cli = ["ffi", "uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[dependencies]
+base64 = "0.23"
+serde_json = "1"
+thiserror = "2"
+uniffi = { version = "0.33", features = ["build"], optional = true }
