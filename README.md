@@ -4,9 +4,9 @@
 
 On-demand Android screen translator (**Dịch Nhanh**, `com.hdanh.gti`) powered by an offscreen Android `WebView` + shared Rust core (`gti-core` via UniFFI), plus a desktop CLI (`gti-translate`). Works signed out — no Google account required.
 
-<!-- Add your demo GIF at docs/demo.gif and uncomment:
-![Demo](docs/demo.gif)
--->
+<p align="center">
+  <img src="docs/demo.gif" alt="Demo" width="320" />
+</p>
 
 ## Download
 
